@@ -39,15 +39,24 @@ describe('WisdomPanelApiService', () => {
     })
   }
 
+  const tokenKey = `access_token-${configMock.username}`
+  let store: Map<string, unknown>
+
   beforeEach(async () => {
+    store = new Map()
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WisdomPanelApiService,
         {
           provide: CACHE_MANAGER,
           useValue: {
-            get: jest.fn(),
-            set: jest.fn(),
+            get: jest.fn(async (key: string) => store.get(key)),
+            set: jest.fn(async (key: string, value: unknown) => {
+              store.set(key, value)
+            }),
+            del: jest.fn(async (key: string) => {
+              store.delete(key)
+            }),
           },
         },
         {
@@ -114,7 +123,143 @@ describe('WisdomPanelApiService', () => {
       jest.spyOn(httpService, 'post').mockImplementation((status, message) => {
         return throwError(() => new Error(message))
       })
-      await expect(service.authenticate(configMock)).rejects.toThrowError()
+      await expect(service.authenticate(configMock)).rejects.toThrow()
+    })
+
+    it('should cap the cached token lifetime at 6 hours', async () => {
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValue(httpResponseMock(200, 'OK', { ...tokenResponseMock, expires_in: 3456000 }))
+      await service.authenticate(configMock)
+      expect(cacheManager.set).toHaveBeenCalledWith(tokenKey, 'mockAccessToken', 6 * 60 * 60 * 1000)
+    })
+
+    it('should share a single login between concurrent requests', async () => {
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValue(httpResponseMock(200, 'OK', tokenResponseMock))
+      const tokens = await Promise.all([
+        service.authenticate(configMock),
+        service.authenticate(configMock),
+        service.authenticate(configMock),
+      ])
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+      expect(tokens).toEqual(['mockAccessToken', 'mockAccessToken', 'mockAccessToken'])
+    })
+
+    it('should log in again on the next call after a failed login', async () => {
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValueOnce(throwError(() => ({ response: { status: 503, data: {} } })))
+        .mockReturnValueOnce(httpResponseMock(200, 'OK', tokenResponseMock))
+      await expect(service.authenticate(configMock)).rejects.toThrow()
+      await expect(service.authenticate(configMock)).resolves.toEqual('mockAccessToken')
+    })
+  })
+
+  describe('token invalidation', () => {
+    const providerError = (status: number) =>
+      throwError(() => ({ response: { status, data: { errors: [] } } }))
+
+    let now: number
+
+    beforeEach(() => {
+      now = Date.parse('2026-11-24T11:37:00Z')
+      jest.spyOn(Date, 'now').mockImplementation(() => now)
+      store.set(tokenKey, 'revokedToken')
+    })
+
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    it('should drop the cached token when Wisdom answers 401', async () => {
+      jest.spyOn(httpService, 'get').mockReturnValue(providerError(401))
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.has(tokenKey)).toBe(false)
+    })
+
+    it('should drop the cached token when an order is rejected with 401', async () => {
+      jest.spyOn(httpService, 'post').mockReturnValue(providerError(401))
+      await expect(service.createPet({} as any, configMock)).rejects.toMatchObject({
+        statusCode: 401,
+      })
+      expect(store.has(tokenKey)).toBe(false)
+    })
+
+    it('should send the next request with a new token after a 401', async () => {
+      jest
+        .spyOn(httpService, 'get')
+        .mockReturnValueOnce(providerError(401))
+        .mockReturnValueOnce(httpResponseMock(200, 'OK', { data: [] }))
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValue(
+          httpResponseMock(200, 'OK', { ...tokenResponseMock, access_token: 'freshToken' }),
+        )
+
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      await service.getResultSets({}, {}, configMock)
+
+      expect(httpService.get).toHaveBeenLastCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: 'Bearer freshToken' }),
+        }),
+      )
+    })
+
+    it.each([500, 502, 503, 429, 422])(
+      'should keep the cached token on HTTP %d',
+      async (status) => {
+        jest.spyOn(httpService, 'get').mockReturnValue(providerError(status))
+        await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+        expect(store.get(tokenKey)).toEqual('revokedToken')
+      },
+    )
+
+    it('should keep the cached token on a network error', async () => {
+      jest.spyOn(httpService, 'get').mockReturnValue(throwError(() => ({ response: undefined })))
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.get(tokenKey)).toEqual('revokedToken')
+    })
+
+    it('should not drop a newer token when a request sent with the old one fails', async () => {
+      jest.spyOn(httpService, 'get').mockImplementation(() => {
+        store.set(tokenKey, 'freshToken')
+        return providerError(401)
+      })
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.get(tokenKey)).toEqual('freshToken')
+    })
+
+    it('should drop the token at most once every 5 minutes', async () => {
+      jest.spyOn(httpService, 'get').mockReturnValue(providerError(401))
+
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.has(tokenKey)).toBe(false)
+
+      store.set(tokenKey, 'secondToken')
+      now += 4 * 60 * 1000
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.get(tokenKey)).toEqual('secondToken')
+
+      now += 60 * 1000
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.has(tokenKey)).toBe(false)
+    })
+
+    it('should apply the cooldown per account', async () => {
+      const otherConfig = { ...configMock, username: 'otheruser' }
+      const otherKey = `access_token-${otherConfig.username}`
+      store.set(otherKey, 'otherToken')
+      jest.spyOn(httpService, 'get').mockReturnValue(providerError(401))
+
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      await expect(service.getResultSets({}, {}, otherConfig)).rejects.toThrow()
+
+      expect(store.has(tokenKey)).toBe(false)
+      expect(store.has(otherKey)).toBe(false)
     })
   })
 
