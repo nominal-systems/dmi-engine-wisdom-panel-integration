@@ -27,6 +27,14 @@ const TOKEN_INVALIDATION_COOLDOWN_MS = 5 * 60 * 1000
 
 const tokenCacheKey = (config: WisdomPanelApiConfig): string => `access_token-${config.username}`
 
+// A missing, zero or non-numeric expires_in would otherwise cache the token with no expiry
+const tokenCacheTtlMs = (expiresIn: number): number => {
+  const ttl = expiresIn * 0.25 * 1000
+  return Number.isFinite(ttl) && ttl > 0
+    ? Math.min(ttl, TOKEN_CACHE_MAX_TTL_MS)
+    : TOKEN_CACHE_MAX_TTL_MS
+}
+
 @Injectable()
 export class WisdomPanelApiService extends BaseApiService {
   private readonly logger: Logger = new Logger(WisdomPanelApiService.name)
@@ -76,7 +84,7 @@ export class WisdomPanelApiService extends BaseApiService {
       )
       if (saveInCache) {
         const key = tokenCacheKey(config)
-        const ttl = Math.min(response.expires_in * 0.25 * 1000, TOKEN_CACHE_MAX_TTL_MS)
+        const ttl = tokenCacheTtlMs(response.expires_in)
         await this.cacheManager.set(key, token, ttl)
         this.logger.debug(
           `Saved new token '${key}' in cache: ${token.slice(-4)} (ttl: ${ttl / 1000}s)`,

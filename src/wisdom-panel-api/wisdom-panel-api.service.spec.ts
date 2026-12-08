@@ -134,6 +134,23 @@ describe('WisdomPanelApiService', () => {
       expect(cacheManager.set).toHaveBeenCalledWith(tokenKey, 'mockAccessToken', 6 * 60 * 60 * 1000)
     })
 
+    it.each([undefined, 'soon', 0])(
+      'should cache the token for 6 hours when expires_in is %p',
+      async (expiresIn) => {
+        jest
+          .spyOn(httpService, 'post')
+          .mockReturnValue(
+            httpResponseMock(200, 'OK', { ...tokenResponseMock, expires_in: expiresIn }),
+          )
+        await service.authenticate(configMock)
+        expect(cacheManager.set).toHaveBeenCalledWith(
+          tokenKey,
+          'mockAccessToken',
+          6 * 60 * 60 * 1000,
+        )
+      },
+    )
+
     it('should share a single login between concurrent requests', async () => {
       jest
         .spyOn(httpService, 'post')
@@ -173,8 +190,89 @@ describe('WisdomPanelApiService', () => {
       jest.restoreAllMocks()
     })
 
-    it('should drop the cached token when Wisdom answers 401', async () => {
+    it.each([
+      ['getKits', () => service.getKits({}, {}, configMock)],
+      ['getResultSets', () => service.getResultSets({}, {}, configMock)],
+      ['getSimplifiedResultSets', () => service.getSimplifiedResultSets('kit-id', configMock)],
+      ['getReportPdfBase64', () => service.getReportPdfBase64('kit-id', configMock)],
+      ['createPet', () => service.createPet({} as any, configMock)],
+      ['getPet', () => service.getPet('VKDZHKS', 'pet-id', configMock)],
+      ['acknowledgeKits', () => service.acknowledgeKits(['kit-id'], configMock)],
+      ['acknowledgeResultSets', () => service.acknowledgeResultSets(['rs-id'], configMock)],
+    ])('should drop the cached token when %s gets a 401', async (_, call) => {
       jest.spyOn(httpService, 'get').mockReturnValue(providerError(401))
+      jest.spyOn(httpService, 'post').mockReturnValue(providerError(401))
+      await expect(call()).rejects.toThrow()
+      expect(store.has(tokenKey)).toBe(false)
+    })
+
+    it('should log in again after a token it obtained itself is rejected', async () => {
+      store.delete(tokenKey)
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValueOnce(
+          httpResponseMock(200, 'OK', { ...tokenResponseMock, access_token: 'tokenA' }),
+        )
+        .mockReturnValueOnce(
+          httpResponseMock(200, 'OK', { ...tokenResponseMock, access_token: 'tokenB' }),
+        )
+      jest
+        .spyOn(httpService, 'get')
+        .mockReturnValueOnce(providerError(401))
+        .mockReturnValueOnce(httpResponseMock(200, 'OK', { data: [] }))
+
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      await service.getResultSets({}, {}, configMock)
+
+      expect(httpService.post).toHaveBeenCalledTimes(2)
+      expect(httpService.get).toHaveBeenLastCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: 'Bearer tokenB' }),
+        }),
+      )
+    })
+
+    it('should drop the token once and log in once when many requests get a 401 together', async () => {
+      jest
+        .spyOn(httpService, 'get')
+        .mockReturnValueOnce(providerError(401))
+        .mockReturnValueOnce(providerError(401))
+        .mockReturnValueOnce(providerError(401))
+        .mockReturnValue(httpResponseMock(200, 'OK', { data: [] }))
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValue(
+          httpResponseMock(200, 'OK', { ...tokenResponseMock, access_token: 'freshToken' }),
+        )
+
+      await Promise.allSettled([
+        service.getResultSets({}, {}, configMock),
+        service.getResultSets({}, {}, configMock),
+        service.getResultSets({}, {}, configMock),
+      ])
+      await Promise.all([
+        service.getResultSets({}, {}, configMock),
+        service.getResultSets({}, {}, configMock),
+        service.getResultSets({}, {}, configMock),
+      ])
+
+      expect(cacheManager.del).toHaveBeenCalledTimes(1)
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+    })
+
+    it('should still drop the cached token right after a 401 for one already replaced', async () => {
+      jest
+        .spyOn(httpService, 'get')
+        .mockImplementationOnce(() => {
+          store.set(tokenKey, 'currentToken')
+          return providerError(401)
+        })
+        .mockReturnValueOnce(providerError(401))
+
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.get(tokenKey)).toEqual('currentToken')
+
       await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
       expect(store.has(tokenKey)).toBe(false)
     })
