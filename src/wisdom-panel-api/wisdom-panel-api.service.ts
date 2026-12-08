@@ -41,6 +41,9 @@ export class WisdomPanelApiService extends BaseApiService {
   private readonly pendingLogins = new Map<string, Promise<string>>()
   private readonly lastInvalidations = new Map<string, number>()
   private readonly tokenInvalidationCooldownMs: number
+  // A failing /oauth/token would otherwise be hit by every call until Wisdom recovers
+  private readonly failedLogins = new Map<string, { error: unknown; failedAt: number }>()
+  private readonly loginFailureBackoffMs: number
 
   constructor(
     @Inject(CACHE_MANAGER) private cacheManager: Cache,
@@ -50,6 +53,9 @@ export class WisdomPanelApiService extends BaseApiService {
     super(httpService)
     this.tokenInvalidationCooldownMs = this.configService.getOrThrow<number>(
       'wisdomApi.tokenInvalidationCooldownMs',
+    )
+    this.loginFailureBackoffMs = this.configService.getOrThrow<number>(
+      'wisdomApi.loginFailureBackoffMs',
     )
   }
 
@@ -62,9 +68,30 @@ export class WisdomPanelApiService extends BaseApiService {
     if (token) {
       return token
     }
+    const failure = this.failedLogins.get(key)
+    const sinceFailureMs = failure ? Date.now() - failure.failedAt : Infinity
+    if (failure && sinceFailureMs < this.loginFailureBackoffMs) {
+      const leftMs = this.loginFailureBackoffMs - sinceFailureMs
+      this.logger.debug(
+        `Login for '${key}' failed ${sinceFailureMs}ms ago; reusing its error for ${leftMs}ms`,
+      )
+      throw failure.error
+    }
     let pending = this.pendingLogins.get(key)
     if (!pending) {
-      pending = this.login(config, true).finally(() => this.pendingLogins.delete(key))
+      pending = this.login(config, true)
+        .then((token) => {
+          this.failedLogins.delete(key)
+          return token
+        })
+        .catch((error) => {
+          this.failedLogins.set(key, { error, failedAt: Date.now() })
+          this.logger.warn(
+            `Login for '${key}' failed: ${error.message}; no new login for ${this.loginFailureBackoffMs / 1000}s`,
+          )
+          throw error
+        })
+        .finally(() => this.pendingLogins.delete(key))
       this.pendingLogins.set(key, pending)
     }
     return pending
