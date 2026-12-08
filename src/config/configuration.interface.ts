@@ -13,4 +13,7 @@ export interface Configuration {
       stuckKitHours: number
     }
   }
+  wisdomApi: {
+    tokenInvalidationCooldownMs: number
+  }
 }

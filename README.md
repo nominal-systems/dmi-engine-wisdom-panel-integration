@@ -24,6 +24,7 @@ yalc add @nominal-systems/dmi-engine-wisdom-panel-integration
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WISDOM_PANEL_STUCK_KIT_HOURS` | `36` | Hours a result set can wait for its kit's report before it is logged as stuck: at most once a day per kit and worker process, and again after a restart, since the time of the last warning is only kept in memory. Until the report is ready the result set is left unacknowledged and retried on every poll. Anything but a positive number (empty, `0`, a typo) falls back to `36`. |
+| `WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS` | `300000` | Minimum time between two invalidations of the cached Wisdom token in one engine process. A 401 drops the cached token so the next call logs in again; a 401 within this window of the previous invalidation leaves the token in place, so a token Wisdom keeps rejecting costs at most one login per window instead of one per call. Anything but a positive number falls back to `300000` (5 minutes). |
 
 ## Feature flags
 
