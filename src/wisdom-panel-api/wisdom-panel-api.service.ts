@@ -21,9 +21,9 @@ import { Cache } from 'cache-manager'
 import { WisdomApiException } from '../exceptions/wisdom-api.exception'
 import { ResponseType } from 'axios'
 import { WisdomPanelApiHttpService } from './wisdom-panel-api-http.service'
+import { ConfigService } from '@nestjs/config'
 
 const TOKEN_CACHE_MAX_TTL_MS = 6 * 60 * 60 * 1000
-const TOKEN_INVALIDATION_COOLDOWN_MS = 5 * 60 * 1000
 
 const tokenCacheKey = (config: WisdomPanelApiConfig): string => `access_token-${config.username}`
 
@@ -40,12 +40,17 @@ export class WisdomPanelApiService extends BaseApiService {
   private readonly logger: Logger = new Logger(WisdomPanelApiService.name)
   private readonly pendingLogins = new Map<string, Promise<string>>()
   private readonly lastInvalidations = new Map<string, number>()
+  private readonly tokenInvalidationCooldownMs: number
 
   constructor(
     @Inject(CACHE_MANAGER) private cacheManager: Cache,
     private readonly httpService: WisdomPanelApiHttpService,
+    private readonly configService: ConfigService,
   ) {
     super(httpService)
+    this.tokenInvalidationCooldownMs = this.configService.getOrThrow<number>(
+      'wisdomApi.tokenInvalidationCooldownMs',
+    )
   }
 
   async authenticate(config: WisdomPanelApiConfig, useCache = true): Promise<string> {
@@ -123,9 +128,12 @@ export class WisdomPanelApiService extends BaseApiService {
     }
     const now = Date.now()
     const lastInvalidation = this.lastInvalidations.get(key)
-    if (lastInvalidation !== undefined && now - lastInvalidation < TOKEN_INVALIDATION_COOLDOWN_MS) {
+    if (
+      lastInvalidation !== undefined &&
+      now - lastInvalidation < this.tokenInvalidationCooldownMs
+    ) {
       this.logger.debug(
-        `Token ${rejectedToken.slice(-4)} for '${key}' was rejected with 401, but it was already replaced less than ${TOKEN_INVALIDATION_COOLDOWN_MS / 60000} minutes ago; keeping it`,
+        `Token ${rejectedToken.slice(-4)} for '${key}' was rejected with 401, but it was already replaced less than ${this.tokenInvalidationCooldownMs / 1000}s ago; keeping it`,
       )
       return
     }

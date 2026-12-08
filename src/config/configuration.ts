@@ -2,6 +2,7 @@ import { Configuration } from './configuration.interface'
 import * as process from 'node:process'
 
 const DEFAULT_STUCK_KIT_HOURS = 36
+const DEFAULT_TOKEN_INVALIDATION_COOLDOWN_MS = 5 * 60 * 1000
 
 // An empty or mistyped value must not become 0 or NaN: either would flag every pending kit as stuck.
 function positiveNumberOrDefault(value: string | undefined, defaultValue: number): number {
@@ -26,5 +27,11 @@ export default (): Configuration => ({
         DEFAULT_STUCK_KIT_HOURS,
       ),
     },
+  },
+  wisdomApi: {
+    tokenInvalidationCooldownMs: positiveNumberOrDefault(
+      process.env.WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS,
+      DEFAULT_TOKEN_INVALIDATION_COOLDOWN_MS,
+    ),
   },
 })

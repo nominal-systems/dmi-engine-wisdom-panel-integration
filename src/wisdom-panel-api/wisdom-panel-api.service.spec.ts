@@ -6,6 +6,7 @@ import { WisdomPanelApiConfig } from '../interfaces/wisdom-panel-api-payloads.in
 import { OAuthTokenResponse } from '../interfaces/wisdom-panel-api-responses.interface'
 import { of, throwError } from 'rxjs'
 import { AxiosRequestHeaders } from 'axios'
+import { ConfigService } from '@nestjs/config'
 
 describe('WisdomPanelApiService', () => {
   let service: WisdomPanelApiService
@@ -42,11 +43,21 @@ describe('WisdomPanelApiService', () => {
   const tokenKey = `access_token-${configMock.username}`
   let store: Map<string, unknown>
 
-  beforeEach(async () => {
+  const createService = async (tokenInvalidationCooldownMs: number): Promise<void> => {
     store = new Map()
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WisdomPanelApiService,
+        {
+          provide: ConfigService,
+          useValue: {
+            getOrThrow: jest.fn((key: string) => {
+              if (key !== 'wisdomApi.tokenInvalidationCooldownMs')
+                throw new Error(`unexpected ${key}`)
+              return tokenInvalidationCooldownMs
+            }),
+          },
+        },
         {
           provide: CACHE_MANAGER,
           useValue: {
@@ -72,6 +83,10 @@ describe('WisdomPanelApiService', () => {
     service = module.get<WisdomPanelApiService>(WisdomPanelApiService)
     cacheManager = module.get<CacheStore>(CACHE_MANAGER)
     httpService = module.get<WisdomPanelApiHttpService>(WisdomPanelApiHttpService)
+  }
+
+  beforeEach(async () => {
+    await createService(5 * 60 * 1000)
   })
 
   it('should be defined', () => {
@@ -343,6 +358,22 @@ describe('WisdomPanelApiService', () => {
       expect(store.get(tokenKey)).toEqual('secondToken')
 
       now += 60 * 1000
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.has(tokenKey)).toBe(false)
+    })
+
+    it('should use the configured cooldown', async () => {
+      await createService(1000)
+      store.set(tokenKey, 'revokedToken')
+      jest.spyOn(httpService, 'get').mockReturnValue(providerError(401))
+
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      store.set(tokenKey, 'secondToken')
+      now += 999
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
+      expect(store.get(tokenKey)).toEqual('secondToken')
+
+      now += 1
       await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow()
       expect(store.has(tokenKey)).toBe(false)
     })

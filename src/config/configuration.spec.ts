@@ -30,4 +30,34 @@ describe('configuration', () => {
       },
     )
   })
+
+  describe('wisdomApi.tokenInvalidationCooldownMs', () => {
+    const original = process.env.WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS
+
+    afterEach(() => {
+      if (original === undefined) {
+        delete process.env.WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS
+      } else {
+        process.env.WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS = original
+      }
+    })
+
+    it('should default to 5 minutes when the variable is not set', () => {
+      delete process.env.WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS
+      expect(configuration().wisdomApi.tokenInvalidationCooldownMs).toBe(5 * 60 * 1000)
+    })
+
+    it.each(['1000', '60000'])('should read %p as milliseconds', (value) => {
+      process.env.WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS = value
+      expect(configuration().wisdomApi.tokenInvalidationCooldownMs).toBe(Number(value))
+    })
+
+    it.each(['', '5m', '0', '-1000', 'Infinity'])(
+      'should fall back to 5 minutes for %p',
+      (value) => {
+        process.env.WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS = value
+        expect(configuration().wisdomApi.tokenInvalidationCooldownMs).toBe(5 * 60 * 1000)
+      },
+    )
+  })
 })
