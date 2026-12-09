@@ -56,6 +56,7 @@ export class WisdomPanelService extends BaseProviderService<WisdomPanelMessageDa
   private readonly duplicateResultSetIds = new Map<string, string[]>()
   // Read once, so a missing setting fails at startup rather than every hospital's batch.
   private readonly stuckKitHours: number
+  private readonly stuckKitAckHours: number
 
   constructor(
     private readonly configService: ConfigService,
@@ -67,6 +68,17 @@ export class WisdomPanelService extends BaseProviderService<WisdomPanelMessageDa
   ) {
     super()
     this.stuckKitHours = this.configService.getOrThrow<number>('processors.results.stuckKitHours')
+    const configuredAckHours = this.configService.getOrThrow<number>(
+      'processors.results.stuckKitAckHours',
+    )
+    // Leave room for at least one daily stuck warning before the same kit is acknowledged.
+    this.stuckKitAckHours =
+      configuredAckHours < this.stuckKitHours + 24 ? this.stuckKitHours + 24 : configuredAckHours
+    if (this.stuckKitAckHours !== configuredAckHours) {
+      this.logger.warn(
+        `WISDOM_PANEL_STUCK_KIT_ACK_HOURS is ${configuredAckHours}h, below WISDOM_PANEL_STUCK_KIT_HOURS (${this.stuckKitHours}h) + 24h, using ${this.stuckKitAckHours}h so a kit is reported as stuck before it is acknowledged`,
+      )
+    }
   }
 
   async testAuth(payload: NullPayloadPayload, metadata: any): Promise<IntegrationTestResponse> {
@@ -299,7 +311,12 @@ export class WisdomPanelService extends BaseProviderService<WisdomPanelMessageDa
         // Wisdom Panel lists a result set before its kit's report is generated (12 h since
         // 2026-09-22), and some kits never get there. Their results and PDF don't exist yet.
         if (!isReportReady(kit)) {
-          this.reportPending(resultSet, kit, metadata)
+          const ackHours = this.ackHoursOf(resultSet, kit)
+          if (ackHours >= this.stuckKitAckHours) {
+            await this.acknowledgeStuckResultSet(resultSet, kit, ackHours, metadata)
+          } else {
+            this.reportPending(resultSet, kit, metadata)
+          }
           continue
         }
         this.stuckKitWarnedAt.delete(kit.id)
@@ -354,6 +371,59 @@ export class WisdomPanelService extends BaseProviderService<WisdomPanelMessageDa
     this.logger.warn(
       `Report of kit ${kit.attributes.code} (result set ${resultSet.id}) of hospital '${hospitalNumber}' is still pending after ${Math.floor(pendingHours)}h (stage: ${kit.attributes['current-stage']}, failure: ${kit.attributes['current-failure'] ?? 'none'}), leaving it unacknowledged`,
     )
+  }
+
+  // The ack clock restarts on a stage change, so a reprocessing kit is not acked on the old
+  // result set's age.
+  private ackHoursOf(resultSet: WisdomPanelResultSetItem, kit: WisdomPanelKitItem): number {
+    const createdAt = Date.parse(resultSet.attributes?.['created-at'])
+    if (Number.isNaN(createdAt)) {
+      return 0
+    }
+    const stageUpdatedAt = Date.parse(kit.attributes['stage-updated-at'] ?? '')
+    const stuckSince = Number.isNaN(stageUpdatedAt)
+      ? createdAt
+      : Math.max(createdAt, stageUpdatedAt)
+    return (Date.now() - stuckSince) / HOUR_MS
+  }
+
+  /**
+   * A kit whose report never becomes ready comes back on every poll forever, so after the ack
+   * threshold its result set is acknowledged without delivering a result.
+   */
+  private async acknowledgeStuckResultSet(
+    resultSet: WisdomPanelResultSetItem,
+    kit: WisdomPanelKitItem,
+    ackHours: number,
+    metadata: WisdomPanelMessageData,
+  ): Promise<void> {
+    const hospitalNumber = metadata.integrationOptions.hospitalNumber
+    const pending =
+      `Report of kit ${kit.attributes.code} (result set ${resultSet.id}) of hospital '${hospitalNumber}' ` +
+      `is still pending after ${Math.floor(ackHours)}h (stage: ${kit.attributes['current-stage']}, ` +
+      `failure: ${kit.attributes['current-failure'] ?? 'none'})`
+
+    if (this.configService.get('processors.results.dryRun')) {
+      this.logger.warn(
+        `[STUCK-ACK] ${pending}, it would be acknowledged without delivering a result`,
+      )
+      return
+    }
+
+    try {
+      await this.wisdomPanelApiService.acknowledgeResultSets(
+        [resultSet.id],
+        metadata.providerConfiguration,
+      )
+    } catch (error) {
+      this.logger.error(
+        `[STUCK-ACK] Failed to acknowledge result set ${resultSet.id} (kit code: ${kit.attributes.code}) of hospital '${hospitalNumber}' without delivering a result: ${error.message}`,
+        error.stack,
+      )
+      return
+    }
+
+    this.logger.warn(`[STUCK-ACK] ${pending}, acknowledged it without delivering a result`)
   }
 
   private firstResultSetIdOfKit(

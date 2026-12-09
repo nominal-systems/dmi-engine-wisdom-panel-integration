@@ -40,11 +40,7 @@ describe('WisdomPanelService', () => {
     acknowledgeResultSets: jest.fn(),
   }
 
-  beforeEach(async () => {
-    featureFlagProviderMock = {
-      isEnabled: jest.fn().mockReturnValue(false),
-    }
-    configServiceMock = { get: jest.fn(), getOrThrow: jest.fn().mockReturnValue(36) }
+  const createService = async (): Promise<WisdomPanelService> => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WisdomPanelService,
@@ -67,7 +63,20 @@ describe('WisdomPanelService', () => {
       ],
     }).compile()
 
-    service = module.get<WisdomPanelService>(WisdomPanelService)
+    return module.get<WisdomPanelService>(WisdomPanelService)
+  }
+
+  beforeEach(async () => {
+    featureFlagProviderMock = {
+      isEnabled: jest.fn().mockReturnValue(false),
+    }
+    configServiceMock = {
+      get: jest.fn(),
+      getOrThrow: jest.fn((key: string) =>
+        key === 'processors.results.stuckKitAckHours' ? 336 : 36,
+      ),
+    }
+    service = await createService()
     jest.clearAllMocks()
   })
 
@@ -439,13 +448,21 @@ describe('WisdomPanelService', () => {
         },
       })
 
-      const pendingKit = (id: string, code: string, currentFailure: string | null = null) => ({
+      const pendingKit = (
+        id: string,
+        code: string,
+        currentFailure: string | null = null,
+        stageUpdatedHoursAgo?: number,
+      ) => ({
         id,
         type: 'kits',
         attributes: {
           code,
           'current-stage': 'generating-report',
           'current-failure': currentFailure,
+          ...(stageUpdatedHoursAgo === undefined
+            ? {}
+            : { 'stage-updated-at': hoursAgo(stageUpdatedHoursAgo) }),
         },
       })
 
@@ -493,6 +510,7 @@ describe('WisdomPanelService', () => {
           data: { notable_and_at_risk_health_test_results: [] },
         })
         apiServiceMock.getReportPdfBase64.mockReset().mockResolvedValue('base64 pdf')
+        apiServiceMock.acknowledgeResultSets.mockReset()
       })
 
       afterEach(() => {
@@ -736,6 +754,359 @@ describe('WisdomPanelService', () => {
           expect(warnSpy).toHaveBeenCalledTimes(2)
           expect(warnSpy).toHaveBeenLastCalledWith(
             expect.stringMatching(/KIT0001.*265h.*failure: none/),
+          )
+        })
+
+        it('should leave a kit pending for less than the ack threshold unacknowledged', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 335)],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          const response: BatchResultsResponse = await service.getBatchResults(payload, metadata)
+          expect(response.results).toEqual([])
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(/result-set-1.*335h.*leaving it unacknowledged/),
+          )
+        })
+
+        it('should acknowledge a result set created exactly at the ack threshold', async () => {
+          jest.useFakeTimers().setSystemTime(new Date('2026-12-01T00:00:00.000Z'))
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 336)],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
+            ['result-set-1'],
+            metadata.providerConfiguration,
+          )
+        })
+
+        it('should leave a result set one minute short of the ack threshold unacknowledged', async () => {
+          jest.useFakeTimers().setSystemTime(new Date('2026-12-01T00:00:00.000Z'))
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 336 - 1 / 60)],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+        })
+
+        it('should acknowledge a stuck kit without delivering a result', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400), resultSet('result-set-2', 'kit-2')],
+            included: [
+              pendingKit('kit-1', 'KIT0001', 'sample-failed'),
+              readyKit('kit-2', 'KIT0002'),
+            ],
+          })
+          const response: BatchResultsResponse = await service.getBatchResults(payload, metadata)
+          expect(response.results).toEqual([{ id: 'result-set-2' }])
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledTimes(1)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
+            ['result-set-1'],
+            metadata.providerConfiguration,
+          )
+          expect(apiServiceMock.getSimplifiedResultSets).not.toHaveBeenCalledWith(
+            'kit-1',
+            expect.anything(),
+          )
+          expect(apiServiceMock.getReportPdfBase64).not.toHaveBeenCalledWith(
+            'kit-1',
+            expect.anything(),
+          )
+          expect(warnSpy).toHaveBeenCalledTimes(1)
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(
+              /^\[STUCK-ACK\] Report of kit KIT0001 \(result set result-set-1\) of hospital '123' is still pending after 400h \(stage: generating-report, failure: sample-failed\), acknowledged it without delivering a result/,
+            ),
+          )
+          expect(errorSpy).not.toHaveBeenCalled()
+        })
+
+        it('should acknowledge a stuck kit whose failure is none', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
+            ['result-set-1'],
+            metadata.providerConfiguration,
+          )
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(/^\[STUCK-ACK\] .*is still pending after 400h .*failure: none/),
+          )
+        })
+
+        it('should acknowledge each stuck result set of the same kit on its own', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [
+              resultSet('result-set-1', 'kit-1', 400),
+              resultSet('result-set-2', 'kit-1', 400),
+            ],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledTimes(2)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenNthCalledWith(
+            1,
+            ['result-set-1'],
+            metadata.providerConfiguration,
+          )
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenNthCalledWith(
+            2,
+            ['result-set-2'],
+            metadata.providerConfiguration,
+          )
+        })
+
+        it('should only log that a stuck kit would be acknowledged in dry run', async () => {
+          configServiceMock.get.mockImplementation(
+            (key: string) => key === 'processors.results.dryRun',
+          )
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [pendingKit('kit-1', 'KIT0001', 'sample-failed')],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+          expect(warnSpy).toHaveBeenCalledTimes(1)
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(
+              /^\[STUCK-ACK\] Report of kit KIT0001 \(result set result-set-1\) of hospital '123' is still pending after 400h \(stage: generating-report, failure: sample-failed\), it would be acknowledged without delivering a result$/,
+            ),
+          )
+        })
+
+        it('should log and carry on when a stuck kit cannot be acknowledged', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400), resultSet('result-set-2', 'kit-2')],
+            included: [pendingKit('kit-1', 'KIT0001'), readyKit('kit-2', 'KIT0002')],
+          })
+          apiServiceMock.acknowledgeResultSets.mockRejectedValue(new Error('Service unavailable'))
+          const response: BatchResultsResponse = await service.getBatchResults(payload, metadata)
+          expect(response.results).toEqual([{ id: 'result-set-2' }])
+          expect(errorSpy).toHaveBeenCalledTimes(1)
+          expect(errorSpy).toHaveBeenCalledWith(
+            expect.stringMatching(
+              /^\[STUCK-ACK\] Failed to acknowledge result set result-set-1.*Service unavailable/,
+            ),
+            expect.any(String),
+          )
+          expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('acknowledged it'))
+        })
+
+        it('should never acknowledge a stuck kit whose result set has no created-at', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [
+              {
+                id: 'result-set-1',
+                type: 'result-sets',
+                attributes: {},
+                relationships: { kit: { data: { type: 'kits', id: 'kit-1' } } },
+              },
+            ],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          const response: BatchResultsResponse = await service.getBatchResults(payload, metadata)
+          expect(response.results).toEqual([])
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+          expect(warnSpy).not.toHaveBeenCalled()
+        })
+
+        it('should never acknowledge a stuck kit whose result set has an invalid created-at', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [
+              {
+                id: 'result-set-1',
+                type: 'result-sets',
+                attributes: { 'created-at': 'not-a-date' },
+                relationships: { kit: { data: { type: 'kits', id: 'kit-1' } } },
+              },
+            ],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          const response: BatchResultsResponse = await service.getBatchResults(payload, metadata)
+          expect(response.results).toEqual([])
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+        })
+
+        it('should not acknowledge a result set whose kit changed stage recently', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [pendingKit('kit-1', 'KIT0001', null, 10)],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(/result-set-1.*400h.*leaving it unacknowledged/),
+          )
+        })
+
+        it('should acknowledge on the kit stage clock rather than the result set age', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [pendingKit('kit-1', 'KIT0001', null, 380)],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
+            ['result-set-1'],
+            metadata.providerConfiguration,
+          )
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(
+              /^\[STUCK-ACK\] Report of kit KIT0001 \(result set result-set-1\) of hospital '123' is still pending after 380h/,
+            ),
+          )
+        })
+
+        it('should ignore an invalid stage-updated-at and use created-at', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [
+              {
+                id: 'kit-1',
+                type: 'kits',
+                attributes: {
+                  code: 'KIT0001',
+                  'current-stage': 'generating-report',
+                  'stage-updated-at': 'not-a-date',
+                },
+              },
+            ],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
+            ['result-set-1'],
+            metadata.providerConfiguration,
+          )
+        })
+
+        it('should never acknowledge a result set with no created-at even when its kit is old', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [
+              {
+                id: 'result-set-1',
+                type: 'result-sets',
+                attributes: {},
+                relationships: { kit: { data: { type: 'kits', id: 'kit-1' } } },
+              },
+            ],
+            included: [pendingKit('kit-1', 'KIT0001', null, 400)],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+          expect(warnSpy).not.toHaveBeenCalled()
+        })
+
+        it('should never acknowledge a stuck kit whose result set has no attributes', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [
+              {
+                id: 'result-set-1',
+                type: 'result-sets',
+                relationships: { kit: { data: { type: 'kits', id: 'kit-1' } } },
+              },
+            ],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          const response: BatchResultsResponse = await service.getBatchResults(payload, metadata)
+          expect(response.results).toEqual([])
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+        })
+
+        it('should warn at most once a day even after acknowledging one of the kit result sets', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital
+            .mockResolvedValueOnce({
+              data: [
+                resultSet('result-set-1', 'kit-1', 240),
+                resultSet('result-set-2', 'kit-1', 240),
+              ],
+              included: [pendingKit('kit-1', 'KIT0001')],
+            })
+            .mockResolvedValueOnce({
+              data: [
+                resultSet('result-set-1', 'kit-1', 400),
+                resultSet('result-set-2', 'kit-1', 240),
+              ],
+              included: [pendingKit('kit-1', 'KIT0001')],
+            })
+          const leavingUnacknowledgedWarns = () =>
+            warnSpy.mock.calls.filter(([message]) =>
+              /still pending .*leaving it unacknowledged/.test(String(message)),
+            )
+
+          await service.getBatchResults(payload, metadata)
+          expect(leavingUnacknowledgedWarns()).toHaveLength(1)
+
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
+            ['result-set-1'],
+            metadata.providerConfiguration,
+          )
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(
+              /^\[STUCK-ACK\] Report of kit KIT0001 \(result set result-set-1\).*400h.*acknowledged it without delivering a result/,
+            ),
+          )
+          expect(leavingUnacknowledgedWarns()).toHaveLength(1)
+        })
+
+        it('should use the configured ack threshold', async () => {
+          configServiceMock.getOrThrow.mockImplementation((key: string) =>
+            key === 'processors.results.stuckKitAckHours' ? 100 : 36,
+          )
+          const configuredService = await createService()
+          apiServiceMock.getUnacknowledgedResultSetsForHospital
+            .mockResolvedValueOnce({
+              data: [resultSet('result-set-1', 'kit-1', 110)],
+              included: [pendingKit('kit-1', 'KIT0001')],
+            })
+            .mockResolvedValueOnce({
+              data: [resultSet('result-set-1', 'kit-1', 90)],
+              included: [pendingKit('kit-1', 'KIT0001')],
+            })
+
+          await configuredService.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledTimes(1)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
+            ['result-set-1'],
+            metadata.providerConfiguration,
+          )
+
+          await configuredService.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledTimes(1)
+        })
+
+        it('should raise an ack threshold that leaves no room for a stuck warning', async () => {
+          configServiceMock.getOrThrow.mockImplementation((key: string) =>
+            key === 'processors.results.stuckKitAckHours' ? 30 : 36,
+          )
+          const clampedService = await createService()
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(
+              /WISDOM_PANEL_STUCK_KIT_ACK_HOURS is 30h.*WISDOM_PANEL_STUCK_KIT_HOURS \(36h\).*using 60h/,
+            ),
+          )
+          apiServiceMock.getUnacknowledgedResultSetsForHospital
+            .mockResolvedValueOnce({
+              data: [resultSet('result-set-1', 'kit-1', 50)],
+              included: [pendingKit('kit-1', 'KIT0001')],
+            })
+            .mockResolvedValueOnce({
+              data: [resultSet('result-set-1', 'kit-1', 61)],
+              included: [pendingKit('kit-1', 'KIT0001')],
+            })
+
+          await clampedService.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+
+          await clampedService.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
+            ['result-set-1'],
+            metadata.providerConfiguration,
           )
         })
 
