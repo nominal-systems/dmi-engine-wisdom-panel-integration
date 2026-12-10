@@ -72,9 +72,9 @@ export class WisdomPanelService extends BaseProviderService<WisdomPanelMessageDa
       'processors.results.stuckKitAckHours',
     )
     // Leave room for at least one daily stuck warning before the same kit is acknowledged.
-    this.stuckKitAckHours =
-      configuredAckHours < this.stuckKitHours + 24 ? this.stuckKitHours + 24 : configuredAckHours
-    if (this.stuckKitAckHours !== configuredAckHours) {
+    this.stuckKitAckHours = configuredAckHours
+    if (configuredAckHours > 0 && configuredAckHours < this.stuckKitHours + 24) {
+      this.stuckKitAckHours = this.stuckKitHours + 24
       this.logger.warn(
         `WISDOM_PANEL_STUCK_KIT_ACK_HOURS is ${configuredAckHours}h, below WISDOM_PANEL_STUCK_KIT_HOURS (${this.stuckKitHours}h) + 24h, using ${this.stuckKitAckHours}h so a kit is reported as stuck before it is acknowledged`,
       )
@@ -311,12 +311,18 @@ export class WisdomPanelService extends BaseProviderService<WisdomPanelMessageDa
         // Wisdom Panel lists a result set before its kit's report is generated (12 h since
         // 2026-09-22), and some kits never get there. Their results and PDF don't exist yet.
         if (!isReportReady(kit)) {
-          const ackHours = this.ackHoursOf(resultSet, kit)
-          if (ackHours >= this.stuckKitAckHours) {
-            await this.acknowledgeStuckResultSet(resultSet, kit, ackHours, metadata)
-          } else {
-            this.reportPending(resultSet, kit, metadata)
+          // Only the stage seen in production is auto-acknowledged; any other not-ready stage waits.
+          if (
+            this.stuckKitAckHours > 0 &&
+            kit.attributes['current-stage'] === 'generating-report'
+          ) {
+            const ackHours = this.ackHoursOf(resultSet, kit)
+            if (ackHours >= this.stuckKitAckHours) {
+              await this.acknowledgeStuckResultSet(resultSet, kit, ackHours, metadata)
+              continue
+            }
           }
+          this.reportPending(resultSet, kit, metadata)
           continue
         }
         this.stuckKitWarnedAt.delete(kit.id)

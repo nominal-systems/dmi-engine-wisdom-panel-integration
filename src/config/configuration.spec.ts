@@ -42,9 +42,9 @@ describe('configuration', () => {
       }
     })
 
-    it('should default to 336 hours when the variable is not set', () => {
+    it('should default to 0 hours (disabled) when the variable is not set', () => {
       delete process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS
-      expect(configuration().processors.results.stuckKitAckHours).toBe(336)
+      expect(configuration().processors.results.stuckKitAckHours).toBe(0)
     })
 
     it.each(['48', '1.5'])('should read %p as a number of hours', (value) => {
@@ -53,10 +53,10 @@ describe('configuration', () => {
     })
 
     it.each(['', ' ', '336h', 'abc', '0', '-12', 'Infinity'])(
-      'should fall back to 336 hours for %p',
+      'should keep the feature disabled for %p',
       (value) => {
         process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS = value
-        expect(configuration().processors.results.stuckKitAckHours).toBe(336)
+        expect(configuration().processors.results.stuckKitAckHours).toBe(0)
       },
     )
   })

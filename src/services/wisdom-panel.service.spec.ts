@@ -429,7 +429,12 @@ describe('WisdomPanelService', () => {
       const payload = {} as unknown as NullPayloadPayload
       const metadata = {
         integrationOptions: { hospitalNumber: '123' },
-        providerConfiguration: {},
+        providerConfiguration: {
+          baseUrl: 'https://wisdom.test',
+          username: 'user',
+          password: 'pass',
+          organizationUnitId: 'org-1',
+        },
       } as unknown as WisdomPanelMessageData
 
       const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3600 * 1000).toISOString()
@@ -793,6 +798,73 @@ describe('WisdomPanelService', () => {
           expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
         })
 
+        it('should not acknowledge anything when the feature is disabled', async () => {
+          configServiceMock.getOrThrow.mockImplementation((key: string) =>
+            key === 'processors.results.stuckKitAckHours' ? 0 : 36,
+          )
+          const disabledService = await createService()
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [pendingKit('kit-1', 'KIT0001')],
+          })
+          const response: BatchResultsResponse = await disabledService.getBatchResults(
+            payload,
+            metadata,
+          )
+          expect(response.results).toEqual([])
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringMatching(/result-set-1.*400h.*leaving it unacknowledged/),
+          )
+        })
+
+        it('should not raise a disabled ack threshold to the stuck threshold', async () => {
+          configServiceMock.getOrThrow.mockImplementation((key: string) =>
+            key === 'processors.results.stuckKitAckHours' ? 0 : 36,
+          )
+          await createService()
+          expect(warnSpy).not.toHaveBeenCalled()
+        })
+
+        it('should not acknowledge a report-ready kit without readiness timestamps however old', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [readyKit('kit-1', 'KIT0001', {})],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+        })
+
+        it('should not acknowledge a kit whose stage is null however old', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [
+              {
+                id: 'kit-1',
+                type: 'kits',
+                attributes: { code: 'KIT0001', 'current-stage': null as unknown as string },
+              },
+            ],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+        })
+
+        it('should not acknowledge a kit still processing however old', async () => {
+          apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
+            data: [resultSet('result-set-1', 'kit-1', 400)],
+            included: [
+              {
+                id: 'kit-1',
+                type: 'kits',
+                attributes: { code: 'KIT0001', 'current-stage': 'processing' },
+              },
+            ],
+          })
+          await service.getBatchResults(payload, metadata)
+          expect(apiServiceMock.acknowledgeResultSets).not.toHaveBeenCalled()
+        })
+
         it('should acknowledge a stuck kit without delivering a result', async () => {
           apiServiceMock.getUnacknowledgedResultSetsForHospital.mockResolvedValue({
             data: [resultSet('result-set-1', 'kit-1', 400), resultSet('result-set-2', 'kit-2')],
@@ -1123,7 +1195,7 @@ describe('WisdomPanelService', () => {
           await service.acknowledgeResult({ id: 'result-set-1' } as IdPayload, metadata)
           expect(apiServiceMock.acknowledgeResultSets).toHaveBeenCalledWith(
             ['result-set-1', 'result-set-2'],
-            expect.anything(),
+            metadata.providerConfiguration,
           )
         })
       })
