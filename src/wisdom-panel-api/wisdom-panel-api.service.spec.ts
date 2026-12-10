@@ -351,6 +351,20 @@ describe('WisdomPanelApiService', () => {
       expect(httpService.post).toHaveBeenCalledTimes(2)
     })
 
+    it('should start the window when the login fails, not when it starts', async () => {
+      // A login that times out after 60 s would otherwise record a failure already past the window
+      jest.spyOn(httpService, 'post').mockImplementation(() => {
+        now += 60 * 1000
+        return loginFailure(503)
+      })
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      now += 10 * 1000
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+    })
+
     it('should open the window on a malformed token response', async () => {
       jest
         .spyOn(httpService, 'post')
