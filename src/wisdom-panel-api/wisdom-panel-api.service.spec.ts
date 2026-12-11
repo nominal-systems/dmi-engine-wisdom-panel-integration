@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common'
 import { Test, TestingModule } from '@nestjs/testing'
 import { CACHE_MANAGER, CacheStore } from '@nestjs/cache-manager'
 import { WisdomPanelApiService } from './wisdom-panel-api.service'
@@ -43,7 +44,10 @@ describe('WisdomPanelApiService', () => {
   const tokenKey = `access_token-${configMock.username}`
   let store: Map<string, unknown>
 
-  const createService = async (tokenInvalidationCooldownMs: number): Promise<void> => {
+  const createService = async (
+    tokenInvalidationCooldownMs: number,
+    loginFailureBackoffMs = 30 * 1000,
+  ): Promise<void> => {
     store = new Map()
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -52,9 +56,10 @@ describe('WisdomPanelApiService', () => {
           provide: ConfigService,
           useValue: {
             getOrThrow: jest.fn((key: string) => {
-              if (key !== 'wisdomApi.tokenInvalidationCooldownMs')
-                throw new Error(`unexpected ${key}`)
-              return tokenInvalidationCooldownMs
+              if (key === 'wisdomApi.tokenInvalidationCooldownMs')
+                return tokenInvalidationCooldownMs
+              if (key === 'wisdomApi.loginFailureBackoffMs') return loginFailureBackoffMs
+              throw new Error(`unexpected ${key}`)
             }),
           },
         },
@@ -94,6 +99,10 @@ describe('WisdomPanelApiService', () => {
   })
 
   describe('authenticate', () => {
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
     it('should use a token from the cache if available', async () => {
       jest.spyOn(cacheManager, 'get').mockReturnValue('mockAccessToken')
       const token: string = await service.authenticate(configMock)
@@ -179,13 +188,207 @@ describe('WisdomPanelApiService', () => {
       expect(tokens).toEqual(['mockAccessToken', 'mockAccessToken', 'mockAccessToken'])
     })
 
-    it('should log in again on the next call after a failed login', async () => {
+    it('should log in again once the failed login backoff has elapsed', async () => {
+      let now = Date.parse('2026-11-24T11:37:00Z')
+      jest.spyOn(Date, 'now').mockImplementation(() => now)
       jest
         .spyOn(httpService, 'post')
         .mockReturnValueOnce(throwError(() => ({ response: { status: 503, data: {} } })))
         .mockReturnValueOnce(httpResponseMock(200, 'OK', tokenResponseMock))
       await expect(service.authenticate(configMock)).rejects.toThrow()
+      now += 30 * 1000
       await expect(service.authenticate(configMock)).resolves.toEqual('mockAccessToken')
+    })
+  })
+
+  describe('failed login backoff', () => {
+    const loginFailure = (status: number) => throwError(() => ({ response: { status, data: {} } }))
+
+    let now: number
+
+    beforeEach(() => {
+      now = Date.parse('2026-11-24T11:37:00Z')
+      jest.spyOn(Date, 'now').mockImplementation(() => now)
+    })
+
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    it('should stop calling /oauth/token and rethrow the same error inside the window', async () => {
+      jest.spyOn(httpService, 'post').mockReturnValue(loginFailure(503))
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      now += 10 * 1000
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      now += 10 * 1000
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+    })
+
+    it('should fail a public method inside the window without calling the API', async () => {
+      jest.spyOn(httpService, 'post').mockReturnValue(loginFailure(503))
+      jest.spyOn(httpService, 'get').mockReturnValue(httpResponseMock(200, 'OK', { data: [] }))
+
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow('[HTTP 503]')
+      now += 1000
+      await expect(service.getResultSets({}, {}, configMock)).rejects.toThrow('[HTTP 503]')
+
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+      expect(httpService.get).not.toHaveBeenCalled()
+    })
+
+    it('should share one failing login between concurrent callers', async () => {
+      jest.spyOn(httpService, 'post').mockReturnValue(loginFailure(503))
+
+      const results = await Promise.allSettled([
+        service.authenticate(configMock),
+        service.authenticate(configMock),
+        service.authenticate(configMock),
+      ])
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+
+      expect(results.every((result) => result.status === 'rejected')).toBe(true)
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+    })
+
+    it('should serve the cached error until the window ends and log in again after it', async () => {
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValueOnce(loginFailure(503))
+        .mockReturnValueOnce(httpResponseMock(200, 'OK', tokenResponseMock))
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      now += 30 * 1000 - 1
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+
+      now += 1
+      await expect(service.authenticate(configMock)).resolves.toEqual('mockAccessToken')
+      expect(httpService.post).toHaveBeenCalledTimes(2)
+      expect(store.get(tokenKey)).toEqual('mockAccessToken')
+    })
+
+    it('should keep the window per account', async () => {
+      const otherConfig = { ...configMock, username: 'otheruser' }
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValueOnce(loginFailure(503))
+        .mockReturnValueOnce(httpResponseMock(200, 'OK', tokenResponseMock))
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      await expect(service.authenticate(otherConfig)).resolves.toEqual('mockAccessToken')
+
+      expect(httpService.post).toHaveBeenCalledTimes(2)
+    })
+
+    it('should still call /oauth/token for testAuth inside the window', async () => {
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValueOnce(loginFailure(503))
+        .mockReturnValueOnce(httpResponseMock(200, 'OK', tokenResponseMock))
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      await expect(service.testAuth(configMock)).resolves.toBeUndefined()
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+
+      expect(httpService.post).toHaveBeenCalledTimes(2)
+      expect(store.has(tokenKey)).toBe(false)
+    })
+
+    it('should not open a window for a failed testAuth', async () => {
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValueOnce(loginFailure(401))
+        .mockReturnValueOnce(httpResponseMock(200, 'OK', tokenResponseMock))
+
+      await expect(service.testAuth(configMock)).rejects.toThrow()
+      await expect(service.authenticate(configMock)).resolves.toEqual('mockAccessToken')
+
+      expect(httpService.post).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([
+      ['bad credentials', () => loginFailure(401)],
+      ['a network error', () => throwError(() => ({ response: undefined }))],
+    ])('should open the window on %s', async (_, failure) => {
+      jest.spyOn(httpService, 'post').mockReturnValue(failure())
+
+      await expect(service.authenticate(configMock)).rejects.toThrow()
+      await expect(service.authenticate(configMock)).rejects.toThrow()
+
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+    })
+
+    it('should honor a custom backoff from the configuration', async () => {
+      await createService(5 * 60 * 1000, 1000)
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValueOnce(loginFailure(503))
+        .mockReturnValueOnce(httpResponseMock(200, 'OK', tokenResponseMock))
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      now += 999
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+
+      now += 1
+      await expect(service.authenticate(configMock)).resolves.toEqual('mockAccessToken')
+      expect(httpService.post).toHaveBeenCalledTimes(2)
+    })
+
+    it('should restart the window from the latest failure', async () => {
+      jest.spyOn(httpService, 'post').mockReturnValue(loginFailure(503))
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      now += 30 * 1000
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      expect(httpService.post).toHaveBeenCalledTimes(2)
+
+      now += 1
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      expect(httpService.post).toHaveBeenCalledTimes(2)
+    })
+
+    it('should start the window when the login fails, not when it starts', async () => {
+      // A login that times out after 60 s would otherwise record a failure already past the window
+      jest.spyOn(httpService, 'post').mockImplementation(() => {
+        now += 60 * 1000
+        return loginFailure(503)
+      })
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      now += 10 * 1000
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+    })
+
+    it('should open the window on a malformed token response', async () => {
+      jest
+        .spyOn(httpService, 'post')
+        .mockReturnValue(
+          httpResponseMock(200, 'OK', { ...tokenResponseMock, access_token: undefined }),
+        )
+
+      await expect(service.authenticate(configMock)).rejects.toThrow()
+      await expect(service.authenticate(configMock)).rejects.toThrow()
+
+      expect(httpService.post).toHaveBeenCalledTimes(1)
+      expect(store.has(tokenKey)).toBe(false)
+    })
+
+    it('should warn once per failed login, not once per call', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+      jest.spyOn(httpService, 'post').mockReturnValue(loginFailure(503))
+
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+      await expect(service.authenticate(configMock)).rejects.toThrow('[HTTP 503]')
+
+      expect(Logger.prototype.warn).toHaveBeenCalledTimes(1)
+      expect(httpService.post).toHaveBeenCalledTimes(1)
     })
   })
 

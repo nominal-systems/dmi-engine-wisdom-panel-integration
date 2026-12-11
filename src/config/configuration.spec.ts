@@ -60,4 +60,34 @@ describe('configuration', () => {
       },
     )
   })
+
+  describe('wisdomApi.loginFailureBackoffMs', () => {
+    const original = process.env.WISDOM_PANEL_LOGIN_FAILURE_BACKOFF_MS
+
+    afterEach(() => {
+      if (original === undefined) {
+        delete process.env.WISDOM_PANEL_LOGIN_FAILURE_BACKOFF_MS
+      } else {
+        process.env.WISDOM_PANEL_LOGIN_FAILURE_BACKOFF_MS = original
+      }
+    })
+
+    it('should default to 30 seconds when the variable is not set', () => {
+      delete process.env.WISDOM_PANEL_LOGIN_FAILURE_BACKOFF_MS
+      expect(configuration().wisdomApi.loginFailureBackoffMs).toBe(30 * 1000)
+    })
+
+    it.each(['1000', '60000'])('should read %p as milliseconds', (value) => {
+      process.env.WISDOM_PANEL_LOGIN_FAILURE_BACKOFF_MS = value
+      expect(configuration().wisdomApi.loginFailureBackoffMs).toBe(Number(value))
+    })
+
+    it.each(['', '30s', '0', '-1000', 'Infinity'])(
+      'should fall back to 30 seconds for %p',
+      (value) => {
+        process.env.WISDOM_PANEL_LOGIN_FAILURE_BACKOFF_MS = value
+        expect(configuration().wisdomApi.loginFailureBackoffMs).toBe(30 * 1000)
+      },
+    )
+  })
 })

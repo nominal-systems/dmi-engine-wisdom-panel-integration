@@ -15,5 +15,6 @@ export interface Configuration {
   }
   wisdomApi: {
     tokenInvalidationCooldownMs: number
+    loginFailureBackoffMs: number
   }
 }
