@@ -11,6 +11,7 @@ export interface Configuration {
     results: {
       dryRun: boolean
       stuckKitHours: number
+      stuckKitAckHours: number
     }
   }
   wisdomApi: {

@@ -2,6 +2,7 @@ import { Configuration } from './configuration.interface'
 import * as process from 'node:process'
 
 const DEFAULT_STUCK_KIT_HOURS = 36
+const DEFAULT_STUCK_KIT_ACK_HOURS = 21 * 24
 const DEFAULT_TOKEN_INVALIDATION_COOLDOWN_MS = 5 * 60 * 1000
 const DEFAULT_LOGIN_FAILURE_BACKOFF_MS = 30 * 1000
 
@@ -27,6 +28,14 @@ export default (): Configuration => ({
         process.env.WISDOM_PANEL_STUCK_KIT_HOURS,
         DEFAULT_STUCK_KIT_HOURS,
       ),
+      // Only an explicit 0 turns it off; any other invalid value keeps the 3-week default.
+      stuckKitAckHours:
+        process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS?.trim() === '0'
+          ? 0
+          : positiveNumberOrDefault(
+              process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS,
+              DEFAULT_STUCK_KIT_ACK_HOURS,
+            ),
     },
   },
   wisdomApi: {

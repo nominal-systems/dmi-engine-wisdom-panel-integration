@@ -31,6 +31,41 @@ describe('configuration', () => {
     )
   })
 
+  describe('processors.results.stuckKitAckHours', () => {
+    const original = process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS
+
+    afterEach(() => {
+      if (original === undefined) {
+        delete process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS
+      } else {
+        process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS = original
+      }
+    })
+
+    it('should default to 504 hours (3 weeks) when the variable is not set', () => {
+      delete process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS
+      expect(configuration().processors.results.stuckKitAckHours).toBe(504)
+    })
+
+    it.each(['0', ' 0 '])('should turn the feature off for %p', (value) => {
+      process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS = value
+      expect(configuration().processors.results.stuckKitAckHours).toBe(0)
+    })
+
+    it.each(['48', '1.5'])('should read %p as a number of hours', (value) => {
+      process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS = value
+      expect(configuration().processors.results.stuckKitAckHours).toBe(Number(value))
+    })
+
+    it.each(['', ' ', '336h', 'abc', '-12', 'Infinity'])(
+      'should fall back to 504 hours for %p',
+      (value) => {
+        process.env.WISDOM_PANEL_STUCK_KIT_ACK_HOURS = value
+        expect(configuration().processors.results.stuckKitAckHours).toBe(504)
+      },
+    )
+  })
+
   describe('wisdomApi.tokenInvalidationCooldownMs', () => {
     const original = process.env.WISDOM_PANEL_TOKEN_INVALIDATION_COOLDOWN_MS
 
