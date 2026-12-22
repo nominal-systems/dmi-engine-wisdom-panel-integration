@@ -73,6 +73,7 @@ describe('WisdomPanelApiInterceptor', () => {
       emit = jest.fn()
       const axiosRef = {
         interceptors: {
+          request: { use: () => undefined },
           response: {
             use: (fulfilled, rejected) => {
               onFulfilled = fulfilled
